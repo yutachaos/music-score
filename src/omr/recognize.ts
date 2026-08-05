@@ -920,6 +920,8 @@ interface Lead {
   endX: number // glyphs left of this are clef/time-signature/key-signature, not notes
   // the clef glyph's own box: head candidates inside it are clef parts, not notes
   clefBox: { minX: number; maxX: number } | null
+  // number of sharp signs found in the key signature (treble only; 0 for bass/none)
+  sharpCount: number
 }
 
 // the clef is the leftmost large glyph on the staff: a treble clef extends far
@@ -1018,6 +1020,7 @@ function detectLead(bin: Uint8Array, width: number, height: number, staff: Staff
             clef: 'bass',
             endX: Math.round(dotMaxX + 2 * s),
             clefBox: { minX: Math.min(body.minX, dotMinX - 2.8 * s), maxX: dotMaxX },
+            sharpCount: 0,
           }
         }
       }
@@ -1025,8 +1028,8 @@ function detectLead(bin: Uint8Array, width: number, height: number, staff: Staff
     // low-res scans fuse the dots into the body: fall back to "compact
     // leftmost glyph means bass", but mask nothing by it -- such a glyph is
     // too easily a note group, and masking would swallow real notes
-    if (clefComp) return { clef: 'bass', endX: 0, clefBox: null }
-    return { clef: null, endX: 0, clefBox: null }
+    if (clefComp) return { clef: 'bass', endX: 0, clefBox: null, sharpCount: 0 }
+    return { clef: null, endX: 0, clefBox: null, sharpCount: 0 }
   }
 
   // time-signature glyphs (digits, common-time C) hug the clef and sit fully
@@ -1052,23 +1055,47 @@ function detectLead(bin: Uint8Array, width: number, height: number, staff: Staff
     }
   }
   let endX = clefComp.maxX
+  let sharpCount = 0
   for (const c of zone.sort((a, b) => a.minX - b.minX)) {
     if (c.minX > endX + 2 * s) break
     const w = c.maxX - c.minX + 1
     const h = c.maxY - c.minY + 1
     const cx = (c.minX + c.maxX) / 2
-    if (c.minY - staff.slope * cx < staff.lines[0] - 0.3 * s) continue
-    if (c.maxY - staff.slope * cx > staff.lines[4] + 0.3 * s) continue
+    // a sharp key-signature glyph merges into one connected blob ~0.7-1.7s
+    // wide, ~1.3-3.6s tall and notably taller than wide (unlike chord-symbol
+    // text above the staff), with two parallel full-height strokes (unlike a
+    // note's head+stem, which is one stroke plus a round head, or flats/text,
+    // which have at most one tall run). Some sharps (e.g. a low one like C#)
+    // sit low enough to also pass the in-band time-sig check below, so this
+    // more specific shape match is checked first.
+    if (w >= 0.7 * s && w <= 1.7 * s && h >= 1.3 * s && h <= 3.6 * s && h >= 2.2 * w) {
+      const strokes = tallColumnGroups(bin, width, height, s, c.minX, c.maxX, c.minY, c.maxY)
+      if (strokes >= 2) {
+        endX = Math.max(endX, c.maxX)
+        sharpCount++
+        continue
+      }
+    }
+    // time-signature digits sit fully inside the staff band; notes do not
+    // qualify because their stems poke outside.
+    const inBand =
+      c.minY - staff.slope * cx >= staff.lines[0] - 0.3 * s &&
+      c.maxY - staff.slope * cx <= staff.lines[4] + 0.3 * s
+    if (!inBand) continue
     if (h < 1.2 * s || w > 2.2 * s) continue
     endX = Math.max(endX, c.maxX)
   }
-  return { clef: 'treble', endX, clefBox: clefComp }
+  return { clef: 'treble', endX, clefBox: clefComp, sharpCount }
 }
 
 // flat key signature order: Bb, Eb, Ab, Db, Gb, Cb, Fb
 const FLAT_KEY_ORDER = ['B', 'E', 'A', 'D', 'G', 'C', 'F'] as const
 // ABC key names by number of flats (0=C, 1=F, 2=Bb, ...)
 const FLAT_KEY_NAMES = ['C', 'F', 'Bb', 'Eb', 'Ab', 'Db', 'Gb', 'Cb'] as const
+// sharp key signature order: F#, C#, G#, D#, A#, E#, B#
+const SHARP_KEY_ORDER = ['F', 'C', 'G', 'D', 'A', 'E', 'B'] as const
+// ABC key names by number of sharps (0=C, 1=G, 2=D, ...)
+const SHARP_KEY_NAMES = ['C', 'G', 'D', 'A', 'E', 'B', 'F#', 'C#'] as const
 
 // detect flat key signature by scanning the y band where the 1st flat sign is placed.
 // run on binOrig (pre-staff-line-removal) so strokes are not fragmented.
@@ -1085,8 +1112,16 @@ function detectKeySig(
   staff: StaffInfo,
   lead: Lead,
   clef: Clef,
-): Partial<Record<string, 'flat'>> {
+): Partial<Record<string, 'flat' | 'sharp'>> {
   if (!lead.clefBox) return {}
+  // sharps are counted directly off the clef/lead scan (detectLead) by their
+  // two-stroke shape, which is unambiguous -- check this first so a sharp
+  // glyph straddling the flat scan's y-band below can't be misread as a flat.
+  if (clef === 'treble' && lead.sharpCount > 0) {
+    const keySig: Partial<Record<string, 'flat' | 'sharp'>> = {}
+    for (let i = 0; i < Math.min(lead.sharpCount, 7); i++) keySig[SHARP_KEY_ORDER[i]] = 'sharp'
+    return keySig
+  }
   const s = staff.spacing
   const x0 = Math.max(0, Math.round(lead.clefBox.maxX + 1))
   const x1 = Math.min(width - 1, Math.round(lead.endX - 1))
@@ -1100,7 +1135,7 @@ function detectKeySig(
   const bellyY0 = Math.round(yCenter + staff.thickness + 1)
   const bellyRun = bellyY0 <= y1 ? maxHorizRunInWindow(bin, width, height, x0, x1, bellyY0, y1) : 0
   if (groups === 0 || bellyRun < Math.round(0.6 * s)) return {}
-  const keySig: Partial<Record<string, 'flat'>> = {}
+  const keySig: Partial<Record<string, 'flat' | 'sharp'>> = {}
   for (let i = 0; i < Math.min(groups, 7); i++) keySig[FLAT_KEY_ORDER[i]] = 'flat'
   return keySig
 }
@@ -1114,7 +1149,8 @@ export function recognize(image: BitmapLike, clef?: Clef): OmrResult {
   const heads: { x: number; y: number }[] = []
   const staffEventCounts: number[] = []
   let usedClef: Clef | undefined = clef
-  let detectedFlats = 0
+  let detectedCount = 0
+  let detectedKind: 'flat' | 'sharp' | undefined
   for (const staff of staves) {
     // recognize each staff on its own horizontal band so systems do not interfere
     const pad = Math.round(4.5 * staff.spacing)
@@ -1123,8 +1159,11 @@ export function recognize(image: BitmapLike, clef?: Clef): OmrResult {
     const local = { ...staff, lines: staff.lines.map((l) => l - y0) }
     const r = recognizeStaff(bin.slice(y0 * width, y1 * width), width, y1 - y0, local, clef)
     usedClef = usedClef ?? r.clef
-    const nFlats = Object.keys(r.keySig).length
-    if (nFlats > detectedFlats) detectedFlats = nFlats
+    const values = Object.values(r.keySig)
+    if (values.length > detectedCount) {
+      detectedCount = values.length
+      detectedKind = values[0]
+    }
     ;(globalThis as { __headDbg?: object[] }).__headDbg?.push(
       ...r.heads.map((h, i) => ({ ...h, y: h.y + y0, minY: h.minY + y0, maxY: h.maxY + y0, ev: r.events[i] })),
     )
@@ -1132,13 +1171,14 @@ export function recognize(image: BitmapLike, clef?: Clef): OmrResult {
     events.push(...r.events)
     heads.push(...r.heads.map((h) => ({ x: h.x, y: h.y + y0 })))
   }
+  const keyNames = detectedKind === 'sharp' ? SHARP_KEY_NAMES : FLAT_KEY_NAMES
   return {
     events,
     heads,
     staffLines: staves.flatMap((st) => st.lines),
     staffSpacing: staves[0].spacing,
     clef: usedClef ?? 'treble',
-    keySig: FLAT_KEY_NAMES[Math.min(detectedFlats, FLAT_KEY_NAMES.length - 1)],
+    keySig: keyNames[Math.min(detectedCount, keyNames.length - 1)],
     staffEventCounts,
   }
 }
@@ -1149,7 +1189,7 @@ function recognizeStaff(
   height: number,
   staff: StaffInfo,
   clef: Clef | undefined,
-): { events: NoteEvent[]; heads: Head[]; clef: Clef; keySig: Partial<Record<string, 'flat'>> } {
+): { events: NoteEvent[]; heads: Head[]; clef: Clef; keySig: Partial<Record<string, 'flat' | 'sharp'>> } {
   const s = staff.spacing
   const hollowHeads = findHollowHeads(bin, width, height, s)
   const binOrig = bin.slice()
@@ -1226,8 +1266,8 @@ function recognizeStaff(
       Math.round(acWx0), Math.round(acWx1), Math.round(acWy0), Math.round(acWy1))
     let accidental: import('../model/types').Accidental | undefined
     if (tcg >= 2) {
-      // sharp or natural: if key sig has a flat on this step, the sign is a natural
-      accidental = keySig[pitch.step] === 'flat' ? 'natural' : 'sharp'
+      // sharp or natural: if the key sig already alters this step, the sign cancels it (natural)
+      accidental = keySig[pitch.step] ? 'natural' : 'sharp'
     } else if (tcg === 1 && prevHeadMaxX <= head.minX - 0.8 * s) {
       const mhr = maxHorizRunInWindow(bin, width, height, head.minX - 0.8 * s, head.minX - 0.1 * s, acWy0, acWy1)
       // flat sign belly is wider than a barline/dot (>= 0.37*s) but narrower than a note head filling the window (< 0.56*s)
