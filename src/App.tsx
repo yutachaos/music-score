@@ -123,9 +123,15 @@ export default function App() {
     function onKeyDown(e: KeyboardEvent) {
       const target = e.target as HTMLElement
       if (['INPUT', 'SELECT', 'TEXTAREA'].includes(target.tagName)) return
-      if ((e.ctrlKey || e.metaKey) && e.key === 'z') {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && e.shiftKey) {
+        e.preventDefault()
+        editor.redo()
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
         e.preventDefault()
         editor.undo()
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') {
+        e.preventDefault()
+        editor.redo()
       } else if (e.key === 'ArrowUp') {
         e.preventDefault()
         editor.movePitch(1)
@@ -289,7 +295,7 @@ export default function App() {
       </div>
       <p className="hint">
         Click the staff to insert a note (after the selected one) / ↑↓: pitch / ←→: move selection /
-        t: tie / Delete: remove / Ctrl+Z: undo / Esc: deselect
+        t: tie / Delete: remove / Ctrl+Z: undo / Ctrl+Shift+Z / Ctrl+Y: redo / Esc: deselect
       </p>
       <div className="score-card">
         <ScoreView

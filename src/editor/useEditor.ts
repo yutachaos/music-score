@@ -6,9 +6,11 @@ export function useEditor(initial: Score) {
   const [score, setScore] = useState(initial)
   const [selected, setSelected] = useState<number | null>(null)
   const past = useRef<NoteEvent[][]>([])
+  const future = useRef<NoteEvent[][]>([])
 
   function commit(events: NoteEvent[]) {
     past.current.push(score.events)
+    future.current = []
     setScore((s) => ({ ...s, events }))
   }
 
@@ -72,7 +74,16 @@ export function useEditor(initial: Score) {
   function undo() {
     const prev = past.current.pop()
     if (!prev) return
+    future.current.push(score.events)
     setScore((s) => ({ ...s, events: prev }))
+    setSelected(null)
+  }
+
+  function redo() {
+    const next = future.current.pop()
+    if (!next) return
+    past.current.push(score.events)
+    setScore((s) => ({ ...s, events: next }))
     setSelected(null)
   }
 
@@ -84,6 +95,7 @@ export function useEditor(initial: Score) {
     setScore(next)
     setSelected(null)
     past.current = []
+    future.current = []
   }
 
   return {
@@ -96,6 +108,7 @@ export function useEditor(initial: Score) {
     toggleTie,
     moveSelection,
     undo,
+    redo,
     setMeta,
     replaceScore,
   }
